@@ -1,8 +1,8 @@
 """
-TBD
+Main scan cycle logic for the softPLC
 """
 from logger_config import log
-from plc.rate_of_change import RateOfChangeTracker
+from plc.rate_of_change import RateOfChangeTracker, RocStatus
 from plc.sensor_store import SensorStore, SensorStatus
 import asyncio
 
@@ -23,7 +23,6 @@ def _s16(raw: int) -> int:
 
 
 class ScanTask:
-    """Owns the state and steps of the fast scan loop."""
 
     def __init__(self, tags, rtu, store: SensorStore, sensor_map, device, scan_time: float = 0.1):
         self.tags = tags
@@ -55,20 +54,46 @@ class ScanTask:
             if s.roc_enabled
         }
 
-    async def run(self):
-        log.info("scan_task started")
-        loop = asyncio.get_running_loop()
+    def initialize(self) -> None:
+        """
+        Initialize and zerorise relevant tags at boot-up
+        """
+        log.info("initialization")
 
+        # Set all coils to 0
+        for name, tag in self.tags.defs.items():
+            if tag.table == "coil":
+                self.tags.set_raw(name, False, override=True)
+        
+        fault_word = 0
+
+        for sensor in self._sensor_map:
+            log.debug(f"initializing {sensor.tag} status register to: UNKNOWN")
+            self.tags.set_raw(sensor.status_tag, SensorStatus.UNKNOWN)
+            # set same sensor fault bit in fault_word
+            fault_word |= (1 << sensor.slot)
+            if sensor.roc_enabled:
+                self.tags.set_raw(sensor.roc_status_tag, RocStatus.UNKNOWN)
+                log.debug(f"initializing {sensor.roc_status_tag} status register to: UNKNOWN")
+
+
+        # write fault word to modbus store
+        self.tags.set_raw("sensor_fault_word", fault_word)
+
+
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
         # list of syncronous calls
         sync_steps = (
-            self._periodic_resync,
+       #     self._periodic_resync,
             self._update_rocs,
             self._update_diff_tags,
             self._calculate_chill_effective_ratio,
         )
 
 
-
+        log.info("scan_task started")
         while True:
             t0 = loop.time()
 
@@ -83,7 +108,7 @@ class ScanTask:
                 except Exception:
                     log.exception(f"scan step {step.__name__} failed")
 
-            
+            self._cycles_since_full_resync +=1
             elapsed = loop.time() - t0
             await asyncio.sleep(max(0, self.scan_time - elapsed))
 
@@ -93,31 +118,40 @@ class ScanTask:
 
     async def _update_sensor_readings(self) -> None:
         """
-        Single writer of {sensor}_temp tags and sensor_fault_word.
-
-        Pulls whatever SensorIO.sensor_update_task has most recently
-        published to the shared SensorStore. On OK, publishes the value
-        to the tag as normal. On FAULT (ESP32 sentinel / sensor missing
-        from the bus), the tag is left untouched — freezing the last
-        good value — so the historian doesn't show a cliff-edge drop to
-        the sentinel; the loss is instead visible via sensor_fault_word.
         """
         try:
-            readings = await self.store.snapshot()
+            readings = await self.store.get_snapshot()
             fault_word = 0
                 
-            for m in self._sensor_map:
-                reading = readings.get(m.tag)
-                if reading is None or reading.status != SensorStatus.OK:
-                    # Not yet published (startup) or FAULT: flag it, leave the
-                    # tag frozen at its last good value.
-                    if reading.status == SensorStatus.STALE:
-                        log.error(f"sensor {reading} status={reading.status}" )
-                    fault_word |= (1 << m.slot)
+            for sensor in self._sensor_map:
+                reading = readings.get(sensor.tag)
+                previous_status = self.tags.get_raw(sensor.status_tag)
+
+                if reading is None:
+                    # No status data yet, not even UNKNOWN, skip this read and continue
+                    log.debug(f"tag={sensor.tag} status=None")
                     continue
-                self.tags.set_raw(m.tag, reading.value)
+
+                if previous_status != reading.status:
+                    if reading.status != SensorStatus.OK:
+                        log.error(
+                            f"tag:{sensor.tag} status changed from {SensorStatus(previous_status).name} to {reading.status.name}"
+                        )
+                    else:
+                        log.info(
+                            f"tag:{sensor.tag} status changed from {SensorStatus(previous_status).name} to {reading.status.name}"
+                        )
+
+                if reading.status != SensorStatus.OK:
+                    fault_word |= (1 << sensor.slot)
+                    self.tags.set_raw(sensor.status_tag, reading.status)
+                    continue
+
+                self.tags.set_raw(sensor.tag, reading.value)
+                self.tags.set_raw(sensor.status_tag, SensorStatus.OK)
 
             self.tags.set_raw("sensor_fault_word", fault_word)
+
         except Exception:
             log.exception("sensor reading update failed")
 
@@ -134,7 +168,7 @@ class ScanTask:
 
     def _periodic_resync(self) -> None:
         """Every N cycles, force a full coil resync and log PID status."""
-        if self._cycles_since_full_resync < 50:
+        if self._cycles_since_full_resync < COIL_RESYNC_EVERY_N_CYCLES:
             return
         log.debug(f"periodic coil resync after {self._cycles_since_full_resync} cycles")
         self._last_coil_state = {}
@@ -148,11 +182,44 @@ class ScanTask:
         
         self._cycles_since_roc_update = 0
         for tag, tracker in self._roc_trackers.items():
+            
+            sensor_status = self.tags.get_raw(f"{tag}_status")
+            previous_status = self.tags.get_raw(f"{tag}_roc_status")
+
+            
+
+            if sensor_status != SensorStatus.OK:
+                if previous_status != RocStatus.INPUT_FAULT:
+                    log.error(f"tag:{tag}_roc_status status changed from {RocStatus(previous_status).name} to {RocStatus.INPUT_FAULT.name}")
+                self.tags.set_raw(f"{tag}_roc_status", RocStatus.INPUT_FAULT)
+                tracker.reset()
+                continue
+
             roc = tracker.update(self.tags.get_eng(tag))
             if roc is None:
-                self.tags.set_raw(f"{tag}_roc", SENTINEL)
+                self.tags.set_raw(f"{tag}_roc_status", RocStatus.STARTING)
+               # self.tags.set_raw(f"{tag}_roc", SENTINEL)
             else:
+                self.tags.set_raw(f"{tag}_roc_status", RocStatus.OK)
                 self.tags.set_eng(f"{tag}_roc", roc)
+
+            current_status = self.tags.get_raw(f"{tag}_roc_status")
+
+            if current_status != previous_status:
+                match current_status:
+                    case RocStatus.OK:
+                        log.info(
+                            f"tag:{tag}_roc_status status changed from {RocStatus(previous_status).name} to {RocStatus(current_status).name}"
+                        )
+                    case RocStatus.STARTING:
+                        log.warning(
+                            f"tag:{tag}_roc_status status changed from {RocStatus(previous_status).name} to {RocStatus(current_status).name}"
+                        )
+                    case _:
+                        log.error(
+                            f"tag:{tag}_roc_status status changed from {RocStatus(previous_status).name} to {RocStatus(current_status).name}"
+                        )
+
 
     @staticmethod
     def _delta(reference: int, actual: int) -> int:

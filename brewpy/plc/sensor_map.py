@@ -18,9 +18,18 @@ class SensorMapping:
     roc_enabled: bool = False   # also track rate of change -> tag "<tag>_roc"
     offset: float = 0.0         # calibration offset in degC
 
+
+    @property
+    def status_tag(self) -> str:
+        return f"{self.tag}_status"
+
     @property
     def roc_tag(self) -> str:
         return f"{self.tag}_roc"
+
+    @property
+    def roc_status_tag(self) -> str:
+        return f"{self.tag}_roc_status"
 
 
 def load_sensor_map(filename: str = "sensors.yaml") -> list[SensorMapping]:

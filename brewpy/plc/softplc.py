@@ -28,6 +28,8 @@ class SoftPLC:
     async def start(self):
         """Start the PLC runtime: background tasks for scan, temps, bridge, etc."""
         log.info("SoftPLC.start()")
+        
+        self.scan_task.initialize()
         self._tasks = [
             asyncio.create_task(self.scan_task.run(), name="scan_task"),
             asyncio.create_task(self.sensors.sensor_update_task(), name="sensor_update_task"),

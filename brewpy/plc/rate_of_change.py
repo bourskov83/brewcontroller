@@ -1,5 +1,13 @@
 from collections import deque
 import time
+from enum import IntEnum
+
+
+class RocStatus(IntEnum):
+    OK = 0
+    STARTING = 1
+    INPUT_FAULT = 2
+    UNKNOWN = 100
 
 
 class RateOfChangeTracker:

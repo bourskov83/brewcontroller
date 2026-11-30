@@ -50,14 +50,14 @@ class BridgeTask:
     async def run(self):
         log.info("modbus_bridge_task started")
         try:
-            await self.initialize()
+            #await self.initialize()
             
 
             while True:
                 for flag_tag, handler in self._commands.items():
                     try:
                         if self.tags.read(flag_tag)[0]:
-                            print(f"{flag_tag} received...")
+                            log.debug(f"{flag_tag} received...")
                             await handler()
                             self.tags.write(flag_tag, False)
                     except Exception as e:

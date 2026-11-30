@@ -16,12 +16,13 @@
 #
 # Names starting with "_" are YAML templates, not tags.
 
-_temp:   &temp   { table: ir, dtype: int16, scale: 100, unit: C,     owner: plc }
-_roc:    &roc    { table: hr, dtype: int16, scale: 100, unit: C/min, owner: plc }
-_delta:  &delta  { table: hr, dtype: int16, scale: 100, unit: C,     owner: plc }
-_target: &target { table: hr, dtype: int16, scale: 100, unit: C,     owner: hmi }
-_cmd:    &cmd    { table: coil, dtype: bool, owner: hmi }
-
+_temp:   &temp              { table: ir, dtype: int16, scale: 100, unit: C,     owner: plc }
+_roc:    &roc               { table: hr, dtype: int16, scale: 100, unit: C/min, owner: plc }
+_delta:  &delta             { table: hr, dtype: int16, scale: 100, unit: C,     owner: plc }
+_target: &target            { table: hr, dtype: int16, scale: 100, unit: C,     owner: hmi }
+_cmd:    &cmd               { table: coil, dtype: bool, owner: hmi }
+_temp_status: &temp_status  { table: ir, dtype: uint16, owner: plc}
+_roc_status: &roc_status    { table: ir, dtype: uint16, owner: plc}
 
 # --- Commands from the HMI (pass-through to the ESP32 relays) -------------
 # Which ESP32 coil each one drives is defined in esp32.yaml, not here.
@@ -37,13 +38,10 @@ mlt_temp:          { <<: *temp, addr: 0 }
 mlt_inlet_temp:    { <<: *temp, addr: 1 }
 mlt_outlet_temp:   { <<: *temp, addr: 2 }
 hlt_temp:          { <<: *temp, addr: 3 }
-bk_temp:           { <<: *temp, addr: 5 }
-bk_outlet_temp:    { <<: *temp, addr: 6 }
-# NOTE: the chiller sensors sit at 17 / 19 because the old *_raw tags used the
-# addresses in between. Repacking to 7 / 8 is a separate step (it needs the
-# FUXA tag bindings updated at the same time).
-chill_inlet_temp:  { <<: *temp, addr: 17 }
-chill_outlet_temp: { <<: *temp, addr: 19 }
+bk_temp:           { <<: *temp, addr: 4 }
+bk_outlet_temp:    { <<: *temp, addr: 5 }
+chill_inlet_temp:  { <<: *temp, addr: 6 }
+chill_outlet_temp: { <<: *temp, addr: 7 }
 
 
 # --- Rate of change, computed by the PLC (degC per minute x100) -----------
@@ -71,6 +69,19 @@ chill_max_wort_delta: { <<: *delta, addr: 40 }     # chill_inlet - bk
 chill_effective_ratio: { table: hr, dtype: int16, scale: 100, unit: ratio, owner: plc, addr: 41 }
 
 # One bit per ESP32 slot: bit n set = sensor in slot n is missing or faulted.
-sensor_fault_word:    { table: hr, dtype: uint16, owner: plc, addr: 36 }
+sensor_fault_word:            { table: hr, dtype: uint16, owner: plc, addr: 36 }
+mlt_temp_status:              { <<: *temp_status, addr: 30 }
+mlt_inlet_temp_status:        { <<: *temp_status, addr: 31 }
+mlt_outlet_temp_status:       { <<: *temp_status, addr: 32 }
+hlt_temp_status:              { <<: *temp_status, addr: 33 }
+bk_temp_status:               { <<: *temp_status, addr: 34 }
+bk_outlet_temp_status:        { <<: *temp_status, addr: 35 }
+chill_inlet_temp_status:      { <<: *temp_status, addr: 36 }
+chill_outlet_temp_status:     { <<: *temp_status, addr: 37 }
+hlt_temp_roc_status:          { <<: *roc_status,  addr: 50 }
+mlt_temp_roc_status:          { <<: *roc_status,  addr: 51 }
+bk_temp_roc_status:           { <<: *roc_status,  addr: 52 }
+chill_outlet_temp_roc_status: { <<: *roc_status,  addr: 53 }
+
 
 

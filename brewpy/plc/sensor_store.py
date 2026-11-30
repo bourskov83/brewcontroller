@@ -1,13 +1,16 @@
 import asyncio
 import time
 from dataclasses import dataclass, replace
-from enum import Enum
+from enum import IntEnum
 from logger_config import log
 
-class SensorStatus(Enum):
+class SensorStatus(IntEnum):
     OK = 0
     FAULT = 1
     STALE = 2
+    UNKNOWN = 100
+
+
 
 @dataclass(frozen=True)
 class SensorReading:
@@ -26,7 +29,15 @@ class SensorStore:
     async def get_all(self) -> dict[str, SensorReading]:
         return dict(self._readings)  # shallow copy
 
-    async def snapshot(self):
+    async def get_snapshot(self):
+        """
+        Get a snapshot of all sensor readings in SensorStore with updated SensorStatus
+
+            Parameters:
+
+            Returns:
+                out (dict): All SensorReadings with updated SensorStatus
+        """
         now = time.monotonic()
         out = {}
         for tag, sensor_data in self._readings.items():
