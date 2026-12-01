@@ -11,7 +11,7 @@
 device: esp32-gateway
 
 link:
-  port: rfc2217://192.168.180.17:2217  # --port on sensor_config.py overrides this
+  port: /dev/ttyAMA0                   # --port on sensor_config.py overrides this
   baud: 38400                          # must match MODBUS_BAUD in config.h
   device_id: 1                         # pymodbus' default; confirm against the firmware's slave id
   timeout: 0.3                         # seconds, per serial request

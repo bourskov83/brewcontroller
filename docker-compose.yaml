@@ -33,6 +33,7 @@ services:
         condition: service_healthy
     ports:
       - "1881:1881"
+      - "80:1881"
     volumes:
       - ./fuxa/fuxa-data/appdata:/usr/src/app/FUXA/server/_appdata
       - ./fuxa/fuxa-data/db:/usr/src/app/FUXA/server/_db
@@ -44,6 +45,17 @@ services:
       - brewery-net
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  brewpy:
+    build: ./brewpy
+    container_name: brewpy
+    restart: unless-stopped
+    ports:
+      - "5020:5020"
+    devices:
+      - /dev/ttyAMA2:/dev/ttyAMA0
+    networks:
+      - brewery-net
 
 networks:
   brewery-net:
