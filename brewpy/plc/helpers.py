@@ -2,9 +2,8 @@
 Various helper methods
 """
 
-from typing import List
 
-def decode_sensor_rom(registers: List[int]) -> bytes:
+def decode_sensor_rom(registers: list[int]) -> bytes:
     """
     Decode 4 holding registers into an 8-byte DS18B20 ROM code.
 
@@ -21,7 +20,7 @@ def decode_sensor_rom(registers: List[int]) -> bytes:
     return bytes(b)
 
 
-def encode_rom(rom_str: str) -> List[int]:
+def encode_rom(rom_str: str) -> list[int]:
     """
     Encode an 8-byte ROM string (e.g. "28-8C-63-5B-0F-00-00-00") into
     4 holding registers, matching decode_sensor_rom's byte order.

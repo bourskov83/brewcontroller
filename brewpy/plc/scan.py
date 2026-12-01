@@ -1,41 +1,38 @@
 """
-The fast (100ms) scan loop: read PVs, drive the cascade PID, push
-heater/pump coil states out to the RTU slave.
-
-This was previously one ~70-line method on SoftPLC. It's split here into
-one method per concern (`_update_process_values`, `_update_setpoints`,
-`_run_pid`, `_update_coils`) called in sequence from `run`, so each step
-can be read/tested/changed on its own.
+Main scan cycle logic for the softPLC
 """
-import asyncio
-from typing import Dict
-
 from logger_config import log
-from plc.scaling import reg_to_float, float_to_reg
-from plc.sensor_map import load_sensor_map
-from plc.rate_of_change import RateOfChangeTracker
+from plc.rate_of_change import RateOfChangeTracker, RocStatus
 from plc.sensor_store import SensorStore, SensorStatus
+import asyncio
 
-import traceback
+
+SENTINEL = -32768
+DEFAULT_ROC_WINDOW = 30
+DEFAULT_ROC_MIN_SAMPLES = 10
+
+ROC_DEFAULT_WINDOW_S = 30
+ROC_MIN_SAMPLES = 10
+ROC_UPDATE_EVERY_N_CYCLES = 8  # 800 ms @ 100 ms scan time
+
+COIL_RESYNC_EVERY_N_CYCLES = 50  # force a full coil rewrite (5 s @ 100 ms)
+
+def _s16(raw: int) -> int:
+    """Tags.write() masks to 16 bit, so reads come back unsigned. Make signed."""
+    return raw - 0x10000 if raw & 0x8000 else raw
+
 
 class ScanTask:
-    """Owns the state and steps of the fast scan loop."""
 
-    def __init__(self, tags, rtu, pid, ssr, store: SensorStore, scan_time: float = 0.1):
+    def __init__(self, tags, rtu, store: SensorStore, sensor_map, device, scan_time: float = 0.1):
         self.tags = tags
         self.rtu = rtu
-        self.pid = pid
-        self.ssr = ssr
         self.store = store
         self.scan_time = scan_time
 
         # mode flags — mirrored from the bridge task, read-only here
-        self.mlt_pid_auto = False
-        self.hlt_pid_auto = False
-
-        self._last_mlt_sp = 0
-        self._last_hlt_sp = 0
-        self._last_coil_state: Dict[str, list] = {}
+        self._coil_tags = device.coil_block()
+        self._last_coils = None
         self._cycles_since_full_resync = 0
 
         # ------------------------------------------------------------------
@@ -43,239 +40,206 @@ class ScanTask:
         # ------------------------------------------------------------------
 
 
-        DEFAULT_ROC_WINDOW = 30
-        DEFAULT_ROC_MIN_SAMPLES = 10
-        SENTINEL = -32768
         self._cycles_since_roc_update = 0
-        self._roc_update_every_n_cycles = 8 # 8 scan time cycles is 800ms @ 100ms Scan time
-        sensor_config = load_sensor_map() #load sensor config from sensors.yaml
-        self._sensor_map = sensor_config  # kept for _update_sensor_readings()
-
+        self._sensor_map = sensor_map
         #create a dict of trackers 
-        self._roc_trackers = {}
-        for s in sensor_config:
-            if s.roc_enabled:
-                self._roc_trackers[s.sensor] = RateOfChangeTracker(
-                    name=s.sensor,
-                    window_seconds=getattr(s, "roc_window_seconds", DEFAULT_ROC_WINDOW),
-                    min_samples=DEFAULT_ROC_MIN_SAMPLES,
+        self._roc_trackers = {
+            s.tag: RateOfChangeTracker(
+                    name=s.tag,
+                    window_seconds=getattr(s, "roc_window_seconds", ROC_DEFAULT_WINDOW_S),
+                    min_samples=ROC_MIN_SAMPLES,
                     sentinel=SENTINEL,
-                )       
+            )
+        for s in self._sensor_map
+            if s.roc_enabled
+        }
+
+    def initialize(self) -> None:
+        """
+        Initialize and zerorise relevant tags at boot-up
+        """
+        log.info("initialization")
+
+        # Set all coils to 0
+        for name, tag in self.tags.defs.items():
+            if tag.table == "coil":
+                self.tags.set_raw(name, False, override=True)
+        
+        fault_word = 0
+
+        for sensor in self._sensor_map:
+            log.debug(f"initializing {sensor.tag} status register to: UNKNOWN")
+            self.tags.set_raw(sensor.status_tag, SensorStatus.UNKNOWN)
+            # set same sensor fault bit in fault_word
+            fault_word |= (1 << sensor.slot)
+            if sensor.roc_enabled:
+                self.tags.set_raw(sensor.roc_status_tag, RocStatus.UNKNOWN)
+                log.debug(f"initializing {sensor.roc_status_tag} status register to: UNKNOWN")
+
+
+        # write fault word to modbus store
+        self.tags.set_raw("sensor_fault_word", fault_word)
+
 
 
     async def run(self):
-        log.info("scan_task started")
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
+        # list of syncronous calls
+        sync_steps = (
+       #     self._periodic_resync,
+            self._update_rocs,
+            self._update_diff_tags,
+            self._calculate_chill_effective_ratio,
+        )
 
+
+        log.info("scan_task started")
         while True:
             t0 = loop.time()
 
             await self._update_sensor_readings()
-            mlt_pv, hlt_pv = self._update_process_values()
-            self._update_setpoints()
-            hlt_output, ssr_state = self._run_pid(mlt_pv, hlt_pv)
+            
             await self._update_coils()
-            self._periodic_resync()
-            self._update_rocs()
-            self._update_diff_tags()
-            self._calculate_chill_effective_ratio()
 
+            # iterate over syncronoush calls            
+            for step in sync_steps:
+                try:
+                    step()
+                except Exception:
+                    log.exception(f"scan step {step.__name__} failed")
+
+            self._cycles_since_full_resync +=1
             elapsed = loop.time() - t0
             await asyncio.sleep(max(0, self.scan_time - elapsed))
-            self._cycles_since_full_resync += 1
 
-    # ------------------------------------------------------------------
-    # Steps
-    # ------------------------------------------------------------------
+
+    def _read_s16(self, name: str) -> int:
+        return _s16(self.tags.read(name)[0])
 
     async def _update_sensor_readings(self) -> None:
         """
-        Single writer of {sensor}_temp tags and sensor_fault_word.
-
-        Pulls whatever SensorIO.sensor_update_task has most recently
-        published to the shared SensorStore. On OK, publishes the value
-        to the tag as normal. On FAULT (ESP32 sentinel / sensor missing
-        from the bus), the tag is left untouched — freezing the last
-        good value — so the historian doesn't show a cliff-edge drop to
-        the sentinel; the loss is instead visible via sensor_fault_word.
         """
+        try:
+            readings = await self.store.get_snapshot()
+            fault_word = 0
+                
+            for sensor in self._sensor_map:
+                reading = readings.get(sensor.tag)
+                previous_status = self.tags.get_raw(sensor.status_tag)
 
-        readings = await self.store.get_all()
-        fault_word = 0
-            
-        for m in self._sensor_map:
-            reading = readings.get(m.sensor)
-            if reading is None or reading.status != SensorStatus.OK:
-                # Not yet published (startup) or FAULT: flag it, leave the
-                # tag frozen at its last good value.
-                fault_word |= (1 << m.slot)
-                continue
-            self.tags.write(f"{m.sensor}_temp", int(reading.value))
+                if reading is None:
+                    # No status data yet, not even UNKNOWN, skip this read and continue
+                    log.debug(f"tag={sensor.tag} status=None")
+                    continue
 
-        self.tags.write("sensor_fault_word", fault_word)
+                if previous_status != reading.status:
+                    if reading.status != SensorStatus.OK:
+                        log.error(
+                            f"tag:{sensor.tag} status changed from {SensorStatus(previous_status).name} to {reading.status.name}"
+                        )
+                    else:
+                        log.info(
+                            f"tag:{sensor.tag} status changed from {SensorStatus(previous_status).name} to {reading.status.name}"
+                        )
 
-    def _update_process_values(self) -> tuple[float, float]:
-        """
-        Refresh mlt_pv / hlt_pv tags from the live sensor readings and
-        return them as floats for the PID step.
+                if reading.status != SensorStatus.OK:
+                    fault_word |= (1 << sensor.slot)
+                    self.tags.set_raw(sensor.status_tag, reading.status)
+                    continue
 
-        NOTE: original code set BOTH mlt_pv and hlt_pv from hlt_temp:
-            self.tags.write("mlt_pv", self.tags.read("hlt_temp"))
-            self.tags.write("hlt_pv", self.tags.read("hlt_temp"))
-        That looks like a copy/paste bug (mlt_pv should likely come from
-        mlt_temp) — flagging it here rather than silently "fixing" it,
-        since I don't know if this was intentional during testing.
-        Behavior is preserved as-is below; flip the commented line if
-        the fix is wanted.
-        """
-        self.tags.write("mlt_pv", self.tags.read("hlt_temp"))  # see NOTE above
-        # self.tags.write("mlt_pv", self.tags.read("mlt_temp"))  # <- likely correct
-        self.tags.write("hlt_pv", self.tags.read("hlt_temp"))
+                self.tags.set_raw(sensor.tag, reading.value)
+                self.tags.set_raw(sensor.status_tag, SensorStatus.OK)
 
-        mlt_pv = reg_to_float(self.tags.read("mlt_pv")[0])
-        hlt_pv = reg_to_float(self.tags.read("hlt_pv")[0])
-        return mlt_pv, hlt_pv
+            self.tags.set_raw("sensor_fault_word", fault_word)
 
-    def _update_setpoints(self) -> None:
-        """Pick up operator setpoint changes and push them into the PID."""
-        mlt_sp = self.tags.read("mlt_sp")
-        hlt_sp = self.tags.read("hlt_sp")
+        except Exception:
+            log.exception("sensor reading update failed")
 
-        if mlt_sp != self._last_mlt_sp:
-            log.debug(f"mlt_sp changed from {self._last_mlt_sp} -> {mlt_sp}")
-            self.pid.set_outer_setpoint(reg_to_float(mlt_sp[0]))
-            self._last_mlt_sp = mlt_sp
-
-        # Only take the operator's hlt_sp while MLT isn't in cascade/auto
-        # mode — once MLT auto is on, the PID drives hlt_sp itself (see
-        # _run_pid), so accepting operator writes here would fight it.
-        if hlt_sp != self._last_hlt_sp and not self.mlt_pid_auto:
-            log.debug(f"hlt_sp changed from {self._last_hlt_sp} -> {hlt_sp}")
-            self.pid.set_inner_setpoint(reg_to_float(hlt_sp[0]))
-            self._last_hlt_sp = hlt_sp
-
-    def _run_pid(self, mlt_pv: float, hlt_pv: float) -> tuple[float, int]:
-        """Run one cascade PID step and push the output + SSR state to tags."""
-        hlt_output, hlt_auto_sp = self.pid.compute(outer_pv=mlt_pv, inner_pv=hlt_pv)
-
-        if self.mlt_pid_auto:  # MLT is in AUTO -> PID owns the inner setpoint
-            self.tags.write("hlt_sp", float_to_reg(hlt_auto_sp))
-            self._last_hlt_sp = hlt_auto_sp
-
-        self.tags.write("hlt_heater_output", int(hlt_output))
-
-        ssr_state = self.ssr.update(int(hlt_output))
-        self.tags.write("hlt_heater_state", ssr_state)
-
-        return hlt_output, ssr_state
 
     async def _update_coils(self) -> None:
-        """Push pump/heater coil states to the RTU slave if anything changed."""
-        current_coil_state = {
-            "mlt_pump": self.tags.read("mlt_pump"),
-            "hlt_pump": self.tags.read("hlt_pump"),
-            "bk_pump": self.tags.read("bk_pump"),
-        }
-
-        if current_coil_state == self._last_coil_state:
+        current = [bool(self.tags.get_raw(n)) for n in self._coil_tags]
+        if current == self._last_coils:
             return
-
-        coil_values = []
-        coil_values.extend(current_coil_state["mlt_pump"])
-        coil_values.extend(current_coil_state["hlt_pump"])
-        coil_values.extend(current_coil_state["bk_pump"])
-
         try:
-            await self.rtu.write_coils(0, coil_values)
-            log.debug("coils updated via RTU")
-            self._last_coil_state = current_coil_state.copy()
-        except asyncio.TimeoutError:
-            log.warning("write timeout")
+            await self.rtu.write_coils(0, current)
+            self._last_coils = current
         except Exception as e:
-            log.debug(e)
+            log.warning(f"coil write failed: {e}")
 
     def _periodic_resync(self) -> None:
         """Every N cycles, force a full coil resync and log PID status."""
-        if self._cycles_since_full_resync < 50:
+        if self._cycles_since_full_resync < COIL_RESYNC_EVERY_N_CYCLES:
             return
-        log.debug(self.pid.status()['outer'])
-        log.debug(self.pid.status()['inner'])
         log.debug(f"periodic coil resync after {self._cycles_since_full_resync} cycles")
         self._last_coil_state = {}
         self._cycles_since_full_resync = 0
 
     def _update_rocs(self) -> None:
         """Update the Rate of Change trackers for RoC-enabled sensors"""
-        if self._cycles_since_roc_update < self._roc_update_every_n_cycles:
+        if self._cycles_since_roc_update < ROC_UPDATE_EVERY_N_CYCLES:
             self._cycles_since_roc_update += 1
             return
         
         self._cycles_since_roc_update = 0
-        for name, tracker in self._roc_trackers.items():
-            current_value = self.tags.read(f"{name}_temp")[0]
-            try:
-                roc_value = tracker.update(current_value)
-                if roc_value is None:
-                    reg = [-32768]
-                else:
-                    reg = float_to_reg(roc_value, scale=1)
-                    
-                self.tags.write(f"{name}_temp_roc", reg[0])
-
-            except Exception as e:
-                log.debug(f"{e}")
-                log.debug(f"{traceback.format_exc()}")
-
-    def _calculate_target_delta(self, target_temp: int, actual_temp: int) -> int: 
-        """
-        Calculate difference between target and actual temp, returns delta
-        """
-        if target_temp == 0:
-            return 0
-        if actual_temp is None:
-            return None
-        return actual_temp - target_temp
-
-
-    def _calculate_chill_effective_ratio(self) -> None:
-        """
-        Calculate chiller effectiveness ratio
-        """
-        try:
-            outlet = self.tags.read("chill_outlet_temp")[0]
-            inlet = self.tags.read("chill_inlet_temp")[0]
-            bk = self.tags.read("bk_temp")[0]
-
-            dt_max = bk - inlet
-            MIN_DT_MAX = 50  # raw units = 0.5°C at x100 scale
-
-            if dt_max < MIN_DT_MAX:
-               # log.debug(f"dt_max below threshold ({dt_max/100:.2f}°C) — skipping ratio calc")
-                return
-
-            ratio = (outlet - inlet) / dt_max
-            self.tags.write("chill_effective_ratio", float_to_reg(ratio))
-
-        except Exception as e:
-            log.error(e)
-            log.debug(f"{traceback.format_exc()}")
-
-
-
-    def _update_diff_tags(self) -> None:
-        """
-        update diff tags for targets
-        """
-        try:
-            self.tags.write("mash_target_delta", self._calculate_target_delta(self.tags.read("mash_target_temp")[0], self.tags.read("mlt_temp")[0]))
-            self.tags.write("sparge_target_delta", self._calculate_target_delta(self.tags.read("sparge_target_temp")[0], self.tags.read("hlt_temp")[0]))
-            self.tags.write("pitch_target_delta", self._calculate_target_delta(self.tags.read("pitch_target_temp")[0], self.tags.read("bk_temp")[0]))
-            self.tags.write("chill_max_wort_delta", self._calculate_target_delta(self.tags.read("chill_inlet_temp")[0], self.tags.read("bk_temp")[0]))
-            self.tags.write("chill_delta", self._calculate_target_delta(self.tags.read("chill_inlet_temp")[0], self.tags.read("chill_outlet_temp")[0]))
-
-
-        except Exception as e:
-            log.error(e)
-            log.debug(f"{traceback.format_exc()}")
+        for tag, tracker in self._roc_trackers.items():
+            
+            sensor_status = self.tags.get_raw(f"{tag}_status")
+            previous_status = self.tags.get_raw(f"{tag}_roc_status")
 
             
+
+            if sensor_status != SensorStatus.OK:
+                if previous_status != RocStatus.INPUT_FAULT:
+                    log.error(f"tag:{tag}_roc_status status changed from {RocStatus(previous_status).name} to {RocStatus.INPUT_FAULT.name}")
+                self.tags.set_raw(f"{tag}_roc_status", RocStatus.INPUT_FAULT)
+                tracker.reset()
+                continue
+
+            roc = tracker.update(self.tags.get_eng(tag))
+            if roc is None:
+                self.tags.set_raw(f"{tag}_roc_status", RocStatus.STARTING)
+               # self.tags.set_raw(f"{tag}_roc", SENTINEL)
+            else:
+                self.tags.set_raw(f"{tag}_roc_status", RocStatus.OK)
+                self.tags.set_eng(f"{tag}_roc", roc)
+
+            current_status = self.tags.get_raw(f"{tag}_roc_status")
+
+            if current_status != previous_status:
+                match current_status:
+                    case RocStatus.OK:
+                        log.info(
+                            f"tag:{tag}_roc_status status changed from {RocStatus(previous_status).name} to {RocStatus(current_status).name}"
+                        )
+                    case RocStatus.STARTING:
+                        log.warning(
+                            f"tag:{tag}_roc_status status changed from {RocStatus(previous_status).name} to {RocStatus(current_status).name}"
+                        )
+                    case _:
+                        log.error(
+                            f"tag:{tag}_roc_status status changed from {RocStatus(previous_status).name} to {RocStatus(current_status).name}"
+                        )
+
+
+    @staticmethod
+    def _delta(reference: int, actual: int) -> int:
+        """actual - reference, or 0 when no reference is set (reference == 0)."""
+        if reference == 0:
+            return 0
+        return actual - reference
+ 
+
+    def _calculate_chill_effective_ratio(self) -> None:
+        outlet, inlet, bk = (self.tags.get_raw(n) for n in ("chill_outlet_temp", "chill_inlet_temp", "bk_temp"))
+        dt_max = bk - inlet
+        if dt_max < 50:
+            return
+        self.tags.set_eng("chill_effective_ratio", (outlet - inlet) / dt_max)
+
+    def _update_diff_tags(self) -> None:
+        get, put = self.tags.get_raw, self.tags.set_raw
+        put("mash_target_delta",    self._delta(get("mash_target_temp"),  get("mlt_temp")))
+        put("sparge_target_delta",  self._delta(get("sparge_target_temp"), get("hlt_temp")))
+        put("pitch_target_delta",   self._delta(get("pitch_target_temp"), get("bk_temp")))
+        put("chill_max_wort_delta", self._delta(get("chill_inlet_temp"),  get("bk_temp")))
+        put("chill_delta",          self._delta(get("chill_inlet_temp"),  get("chill_outlet_temp")))
